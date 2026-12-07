@@ -168,8 +168,10 @@ class LogicalFile(JsonAble):
         self._resetFrameData()
         self.noformList = []
 
-        # Raw bytes of each FData record, grouped by frame, decoded at once at the end.
-        payloads = {}
+        # Raw bytes of the FData records, concatenated per frame in a single buffer (no per record copy kept),
+        # decoded at once at the end.
+        buffers = {}
+        lengths = {}
         frameNumbers = {}
         tmpIflrSegList = []
         for iflrSeg in self.iflrSegList:
@@ -194,17 +196,21 @@ class LogicalFile(JsonAble):
             if frameName not in self.simpleFrames:
                 logger.warning("FData for unknown frame %s, skipped", frameName)
                 continue
-            if frameName not in payloads:
-                payloads[frameName] = []
+            if frameName not in buffers:
+                buffers[frameName] = bytearray()
+                lengths[frameName] = []
                 frameNumbers[frameName] = []
                 self._frameOrder.append(frameName)
-            payloads[frameName].append(lrBytes[bStream.tell():])
+            start = bStream.tell()
+            buffers[frameName] += memoryview(lrBytes)[start:]
+            lengths[frameName].append(len(lrBytes) - start)
             frameNumbers[frameName].append(frameNumber)
 
         for frameName in self._frameOrder:
-            self._decodeFrame(frameName, payloads[frameName], frameNumbers[frameName])
+            # pop: release each frame buffer as soon as it is decoded.
+            self._decodeFrame(frameName, buffers.pop(frameName), lengths.pop(frameName), frameNumbers.pop(frameName))
 
-    def _decodeFrame(self, frameName, payloads, frameNumbers):
+    def _decodeFrame(self, frameName, buffer, lengths, frameNumbers):
         """Decode all the FData of one frame, vectorized when every channel has a fixed size representation."""
         simpleFrame = self.simpleFrames[frameName]
         channels = self._getSimpleChannelsFromFrame(frameName)
@@ -213,8 +219,8 @@ class LogicalFile(JsonAble):
 
         rowDtype = _frameDtype(channels)
         if rowDtype is not None and rowDtype.itemsize > 0 \
-                and all(len(p) == rowDtype.itemsize for p in payloads):
-            raw = np.frombuffer(b''.join(payloads), dtype=rowDtype)
+                and all(n == rowDtype.itemsize for n in lengths):
+            raw = np.frombuffer(buffer, dtype=rowDtype)
             values = []
             for i, c in enumerate(channels):
                 column = reader.decodeRawRC(c.RepCode, raw['f{}'.format(i)])
@@ -226,8 +232,10 @@ class LogicalFile(JsonAble):
 
         # Slow path: variable length representation codes or irregular records.
         fDataList = []
-        for payload, frameNumber in zip(payloads, frameNumbers):
-            fDataList.append(_decodeFData(channels, payload, frameNumber))
+        offset = 0
+        for n, frameNumber in zip(lengths, frameNumbers):
+            fDataList.append(_decodeFData(channels, bytes(buffer[offset:offset + n]), frameNumber))
+            offset += n
         self._frameDataLists[frameName] = fDataList
 
     def _dump(self, path, eflrOnly = False):
