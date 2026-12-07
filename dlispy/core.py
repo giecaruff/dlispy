@@ -1,4 +1,4 @@
-import io
+import mmap
 import os
 
 import click
@@ -27,40 +27,30 @@ def parse(path, eflr_only = False):
 
     start = time.time()
     logger.info("Start parsing DLIS file %s", path)
-    fs = None
-    try:
-        fs = open(path, 'rb')
-
-        # record the total bytes
-        fs.seek(0, io.SEEK_END)
-        total_bytes = fs.tell()
-        # move back to the beginning of the file
-        fs.seek(0, io.SEEK_SET)
-        # fs_seek_start(fs, 0)
+    with open(path, 'rb') as fs:
+        total_bytes = os.fstat(fs.fileno()).st_size
         logger.debug("Start parsing Storage Unit Label")
         sul = StorageUnitLabel.parse(fs)
         logger.debug(sul)
         logger.debug("End parsing Storage Unit Label")
-        vrList = []
-        lrSegList = []
-        while fs.tell() < total_bytes:
-            vr = VisibleRecord.parse(fs)
-            vrList.append(vr)
-            #Lazy loading for IFLR: if lrSeg is part of EFLR, then its body is loaded,
-            #  otherwise only the pos and length are recorded.
-            lrSegList.extend(vr.lrSegList)
-            logger.debug(vr)
+        # Position after the Storage Unit Label (read it before mmap, which may move the file position on Windows).
+        pos = fs.tell()
 
-        logger.debug("Start parsing %s LR Segments", len(lrSegList))
-        lfList = _splitLogicalFiles(lrSegList, fs, eflr_only)
-        logger.info("End parsing DLIS file, found %s LogicalFiles", len(lfList))
+        # Map the whole file in memory: the envelope is scanned with struct.unpack_from on the buffer instead of
+        # issuing several small read/seek calls per segment.
+        with mmap.mmap(fs.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+            lrSegList = []
+            while pos < total_bytes:
+                vr = VisibleRecord.parse_buffer(buf, pos)
+                # Lazy loading for IFLR: if lrSeg is part of EFLR, then its body is loaded,
+                #  otherwise only the pos and length are recorded.
+                lrSegList.extend(vr.lrSegList)
+                pos = vr.endPos
 
-    except IOError as err:
-        logger.error("Can't open DLIS file {}".format(path))
-        fs.close()
-        raise err
-    finally:
-        fs.close()
+            logger.debug("Start parsing %s LR Segments", len(lrSegList))
+            lfList = _splitLogicalFiles(lrSegList, buf, eflr_only)
+            logger.info("End parsing DLIS file, found %s LogicalFiles", len(lfList))
+
     end = time.time()
     logger.info("Took %s sec to parse %s file - %s", end-start, file_size(path), path)
     return sul, lfList
@@ -80,7 +70,6 @@ def dump(df_path, output_path, eflr_only  = False):
 
     :return: None
     """
-    print(eflr_only)
     _, lf_list = parse(df_path, eflr_only)
 
     if not os.path.exists(output_path):
@@ -110,7 +99,7 @@ def dump_all(df_folder_path, output_path, eflr_only = False):
     """
 
     if not os.path.exists(df_folder_path):
-        raise Exception("df_folder_path \"{}\" does not exist")
+        raise Exception("df_folder_path \"{}\" does not exist".format(df_folder_path))
 
     if not os.path.exists(output_path):
         os.makedirs(output_path)
@@ -137,17 +126,13 @@ def _splitLogicalFiles(lrSegList, fs, eflr_only = False):
     lf_list = []
     for lrSeg in lrSegList:
         if lrSeg.isEFLR:
-            if lrSeg.lrType == 0: # FHLR, starts a new LogicalFile, note FHLR must be in a single Logical Record Segment.
-                if len(eflrSegList) == 0:    # first one
-                    eflrSegList.append(lrSeg)
-                else:       # Start a new logical file
-                    # checkLrSeg(eflrSegList)
-                    lf_list.append(LogicalFile(eflrSegList, iflrSegList, fs, eflrOnly=eflr_only))
-                    eflrSegList.clear()
-                    iflrSegList.clear()
-                    eflrSegList.append(lrSeg)
-            else:
-                eflrSegList.append(lrSeg)
+            # FHLR starts a new LogicalFile, note FHLR must be in a single Logical Record Segment.
+            if lrSeg.lrType == 0 and len(eflrSegList) > 0:
+                lf_list.append(LogicalFile(eflrSegList, iflrSegList, fs, eflrOnly=eflr_only))
+                # New lists: the LogicalFile keeps a reference to its segment lists (used by loadIFLR).
+                eflrSegList = []
+                iflrSegList = []
+            eflrSegList.append(lrSeg)
         else:
             iflrSegList.append(lrSeg)
     lf_list.append(LogicalFile(eflrSegList, iflrSegList, fs, eflrOnly=eflr_only))
@@ -160,11 +145,9 @@ def _splitLogicalFiles(lrSegList, fs, eflr_only = False):
 @click.option('--output', default='.', help='The output path')
 @click.option('--eflronly', default=False, help='If only dump EFLRs', type=bool)
 def cli(input, output, eflronly):
-    print('hello world')
     if os.path.exists(input) and os.path.isdir(input):
         dump_all(input, output, eflr_only=eflronly)
     elif os.path.exists(input) and os.path.isfile(input):
-        print(eflronly)
         dump(input, output, eflr_only=eflronly)
     else:
         print('Input dlis file or dir [{}] does not exist'.format(input))

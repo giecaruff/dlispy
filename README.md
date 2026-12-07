@@ -59,6 +59,22 @@ for lf  in logical_file_list: # type:LogicalFile
 
 ```
 
+## Fast access to frame data (numpy)
+`lf.frameArrays` holds, for each frame, a `FrameArray` with one numpy array per channel. It is much faster than
+`lf.frameDataDict` (which is built on first access from `frameArrays`, one `FrameData` object per row).
+A channel with several values (dimension) is a 2-D array of shape `(rows, values)`.
+
+```python
+from dlispy import parse
+
+_, logical_file_list = parse('../data/206_05a-_3_DWL_DWL_WIRE_258276498.DLIS')
+for lf in logical_file_list:
+    for frameName, fa in lf.frameArrays.items():   # type: FrameArray
+        print(frameName, len(fa), fa.channelNames)
+        depth = fa['TDEP']            # column by channel identifier, index or ObName
+        columns = fa.toDict()         # {channel identifier: numpy array}
+```
+
 ## How to dump a dlis file to a readable format
 
 In this sample code, you can see How to dump a dlis file to a read format including. Since each dlis file could include one or more logical files,

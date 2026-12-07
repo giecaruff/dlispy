@@ -1,6 +1,6 @@
 [project]
 name = "dlispy-uff"
-version = "0.1.1"
+version = "0.1.2-dev"
 authors = [
     { name = "Teradata" },
     { name = "GIECAR-UFF" }
@@ -44,6 +44,6 @@ include-package-data = true
 packages = ["dlispy"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["dlispy/tests"]
 
 norecursedirs = [".venv", ".git", "__pycache__"]

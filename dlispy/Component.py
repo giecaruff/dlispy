@@ -17,6 +17,18 @@ ComponentRole = {
     '111': SET
 }
 
+# Role indexed by the 3 most significant bits of a component descriptor.
+ROLE_BY_CODE = (ABSATER, ATTRIB, INVATR, OBJECT, 'reserved', RDSET, RSET, SET)
+
+# Bit masks of the remaining 5 bits of a component descriptor.
+DESC_SET_TYPE = 0x10      # Set: type present
+DESC_SET_NAME = 0x08      # Set: name present
+DESC_LABEL = 0x10         # Attribute: label present
+DESC_COUNT = 0x08         # Attribute: count present
+DESC_REPCODE = 0x04       # Attribute: representation code present
+DESC_UNITS = 0x02         # Attribute: units present
+DESC_VALUE = 0x01         # Attribute: value present
+
 """
 -   An EFLR begins with a Set components. Type in Set is mandatory, name is optional. 
     -   A Redundant Set is an identical copy of some Set written previously in the same Logical File, including the Set 
@@ -142,12 +154,10 @@ class AbsentAttribute(Attribute):
     Represent Absent Attribute.
     """
 
-    def __init__(self, attr):
-        self._label = attr._label
-        self._count = attr._count
-        self._repCode = attr._repCode
-        self._units = attr._units
-        self._value = attr._value
+    def __init__(self, attr=None):
+        super().__init__()
+        if attr is not None:
+            attr.clone(self)
 
 class InvariantAttribute(Attribute):
     """

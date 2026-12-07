@@ -2,7 +2,7 @@ from .StorageUnitLabel import StorageUnitLabel
 from .VisibleRecord import VisibleRecord
 from .common import file_size, myLogger
 
-from .LogicalFile import LogicalFile
+from .LogicalFile import LogicalFile, FrameArray
 from .LogicalRecord import *
 from .core import parse, dump, cli
 

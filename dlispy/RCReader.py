@@ -1,4 +1,5 @@
 import datetime
+import math
 from enum import Enum
 from .common import JsonAble, readBytes
 from struct import Struct
@@ -11,24 +12,54 @@ def _read_struct(stream, _struct):
     """
     Read a struct from a given stream.
     """
-    b = readBytes(stream, _struct.size)
+    b = stream.read(_struct.size)
     if len(b) != _struct.size:
-        raise Exception('Not enough bytes left')
+        raise Exception('Can not read {} bytes only {} left'.format(_struct.size, len(b)))
     return _struct.unpack(b)
 
-S_FSHORT = Struct('>h')
+
+def _fshort_from_raw(v):
+    """Decode a raw 16-bit FSHORT: 12-bit two's complement fractional mantissa (sign + 11 bits) and 4-bit exponent."""
+    m = v >> 4
+    if m & 0x800:
+        m -= 0x1000
+    return math.ldexp(float(m), (v & 0xF) - 11)
+
+
+def _isingl_from_raw(v):
+    """Decode a raw 32-bit IBM System/360 single precision float."""
+    value = math.ldexp(float(v & 0x00FFFFFF), 4 * (((v >> 24) & 0x7F) - 64) - 24)
+    return -value if v & 0x80000000 else value
+
+
+def _vax_swap(v):
+    """VAX stores the two 16-bit words of a float little-endian; reorder the raw big-endian word into S|E|F."""
+    return ((v & 0xFF00FF00) >> 8) | ((v & 0x00FF00FF) << 8)
+
+
+def _vsingl_from_raw(v):
+    """Decode a raw 32-bit VAX F floating point value (as read big-endian from the file)."""
+    v = _vax_swap(v)
+    exp = (v >> 23) & 0xFF
+    if exp == 0:
+        return 0.0
+    value = math.ldexp(float((v & 0x7FFFFF) | 0x800000), exp - 152)
+    return -value if v & 0x80000000 else value
+
+
+S_FSHORT = Struct('>H')
 
 def readFSHORT(stream):
     """
-    Read FSHORT
+    Read FSHORT (low precision floating point)
 
     :type stream: FileIO or ByteIO
     :param stream: the stream object, could be either FileIO or ByteIO
 
     :return: The result
-    :rtype: int
+    :rtype: float
     """
-    return _read_struct(stream, S_FSHORT)
+    return _fshort_from_raw(_read_struct(stream, S_FSHORT)[0])
 
 
 S_FSINGL = Struct('>f')
@@ -108,10 +139,11 @@ def readFSING2(stream):
     return FSING2(stream)
 
 
-#TODO: untested
+S_RAW32 = Struct('>I')
+
 def readISINGL(stream):
     """
-    Read ISINGL from stream
+    Read ISINGL (IBM single precision floating point) from stream
 
     :type stream: FileIO or ByteIO
     :param stream: stream to be read
@@ -120,14 +152,12 @@ def readISINGL(stream):
     :rtype: float
 
     """
-    # raise Exception("ISINGL not supported")
-    return _read_struct(stream, Struct('>i'))
+    return _isingl_from_raw(_read_struct(stream, S_RAW32)[0])
 
 
-#TODO: untested
 def readVSINGL(stream):
     """
-    Read VSINGL from given stream
+    Read VSINGL (VAX single precision floating point) from given stream
 
     :type stream: FileIO or ByteIO
     :param stream: stream to be read
@@ -136,8 +166,7 @@ def readVSINGL(stream):
     :rtype: float
 
     """
-    # raise Exception("VSINGL not supported")
-    return _read_struct(stream, Struct('>i'))
+    return _vsingl_from_raw(_read_struct(stream, S_RAW32)[0])
 
 
 S_FDOUBL = Struct('>d')
@@ -233,7 +262,7 @@ def readCSINGL(stream):
     :rtype: complex
 
     """
-    return complex(S_CSINGL.unpack(stream.read(S_CSINGL.size)))
+    return complex(*_read_struct(stream, S_CSINGL))
 
 
 S_CDOUBL = Struct('>dd')
@@ -247,7 +276,7 @@ def readCDOUBL(stream):
     :return: result
     :rtype: complex
     """
-    return complex(S_CDOUBL.unpack(stream.read(S_CDOUBL.size)))
+    return complex(*_read_struct(stream, S_CDOUBL))
 
 
 S_SSHORT = Struct('>b')
@@ -637,31 +666,82 @@ CODE_TO_RC = {1:'FSHORT',
 RC_TO_CODE =  {v: k for k, v in CODE_TO_RC.items()}
 
 
-READ_RC_METHOD = tuple(
-    [globals()['read'+k] for k, _ in RC_TO_CODE.items()]
-)
+# Index i holds the reader for representation code i (index 0 is unused).
+READ_RC_METHOD = (None,) + tuple(globals()['read' + CODE_TO_RC[c]] for c in range(1, len(CODE_TO_RC) + 1))
 
 
 def readByRC(c, stream):
     """Given an Rep code in integer, read a single value from stream."""
-    if c < 1 or c > len(RC_TO_CODE.items()):
+    if c < 1 or c >= len(READ_RC_METHOD):
         raise Exception('Unexpected rc code :{}'.format(c))
-
-    # index of READ_RC_METHOD starts from 0 but code starts from 1
-    f = globals()['read'+CODE_TO_RC[c]]
-    return f(stream)
+    return READ_RC_METHOD[c](stream)
 
 
-# Vectorized numpy-based reading functions for performance optimization
+# ---------------------------------------------------------------------------
+# Vectorized (numpy) decoding of fixed-size representation codes.
+#
+# RP66 V1 is big-endian. For each fixed-size code that decodes to a plain number we keep the numpy dtype used to
+# read its raw bytes and, for the non IEEE formats, a function converting the raw integers to float64.
+# ---------------------------------------------------------------------------
+
+def _np_fshort(raw):
+    raw = raw.astype(np.int32)
+    m = raw >> 4
+    m = np.where(m & 0x800, m - 0x1000, m)
+    return np.ldexp(m.astype(np.float64), (raw & 0xF) - 11)
+
+
+def _np_isingl(raw):
+    raw = raw.astype(np.int64)
+    frac = (raw & 0x00FFFFFF).astype(np.float64)
+    value = np.ldexp(frac, 4 * (((raw >> 24) & 0x7F) - 64) - 24)
+    return np.where(raw & 0x80000000, -value, value)
+
+
+def _np_vsingl(raw):
+    raw = raw.astype(np.int64)
+    v = ((raw & 0xFF00FF00) >> 8) | ((raw & 0x00FF00FF) << 8)
+    exp = (v >> 23) & 0xFF
+    value = np.ldexp(((v & 0x7FFFFF) | 0x800000).astype(np.float64), exp - 152)
+    value = np.where(exp == 0, 0.0, value)
+    return np.where(((v & 0x80000000) != 0) & (exp != 0), -value, value)
+
+
+# rep code -> numpy dtype of the raw bytes
+RC_RAW_DTYPE = {
+    1: np.dtype('>u2'),     # FSHORT  (converted by _np_fshort)
+    2: np.dtype('>f4'),     # FSINGL
+    5: np.dtype('>u4'),     # ISINGL  (converted by _np_isingl)
+    6: np.dtype('>u4'),     # VSINGL  (converted by _np_vsingl)
+    7: np.dtype('>f8'),     # FDOUBL
+    10: np.dtype('>c8'),    # CSINGL
+    11: np.dtype('>c16'),   # CDOUBL
+    12: np.dtype('>i1'),    # SSHORT
+    13: np.dtype('>i2'),    # SNORM
+    14: np.dtype('>i4'),    # SLONG
+    15: np.dtype('>u1'),    # USHORT
+    16: np.dtype('>u2'),    # UNORM
+    17: np.dtype('>u4'),    # ULONG
+    26: np.dtype('>u1'),    # STATUS
+}
+
+RC_NUMPY_CONVERT = {1: _np_fshort, 5: _np_isingl, 6: _np_vsingl}
+
+
+def decodeRawRC(c, raw):
+    """Convert an array read with RC_RAW_DTYPE[c] into its decoded values."""
+    conv = RC_NUMPY_CONVERT.get(c)
+    return conv(raw) if conv is not None else raw
+
+
 def readByRC_vectorized(c, stream, count):
     """
     Read multiple values of the same representation code efficiently using numpy.
-    
-    For fixed-size types (FSHORT, FSINGL, FDOUBL, etc.), uses numpy.frombuffer for batch reading.
-    Falls back to element-by-element reading for variable-length types (UVARI, ASCII, IDENT, etc.).
-    
-    RP66 V1 standard uses big-endian byte order, which is preserved via explicit dtype specifications.
-    
+
+    Fixed-size numeric codes (see RC_RAW_DTYPE) are decoded in a single numpy.frombuffer call and returned as a numpy
+    array. Other codes (variable length or object values such as UVARI, ASCII, OBNAME, FSING1, DTIME...) fall back to
+    element-by-element reading and are returned as a list.
+
     :param c: Representation code (int)
     :param stream: Input stream
     :param count: Number of values to read
@@ -669,34 +749,13 @@ def readByRC_vectorized(c, stream, count):
     """
     if count <= 0:
         return np.array([])
-    
-    # Fixed-size types that benefit from vectorized reading
-    # Dtype strings explicitly specify big-endian ('>') to match RP66 V1 standard
-    fixed_size_map = {
-        1: ('>i2', 2),      # FSHORT - big-endian signed short
-        2: ('>f4', 4),      # FSINGL - big-endian float32
-        7: ('>f8', 8),      # FDOUBL - big-endian float64
-        12: ('>i1', 1),     # SSHORT - big-endian signed short
-        13: ('>i2', 2),     # SNORM - big-endian signed short
-        14: ('>i4', 4),     # SLONG - big-endian signed int32
-        15: ('>u1', 1),     # USHORT - big-endian unsigned short
-        16: ('>u2', 2),     # UNORM - big-endian unsigned short
-        17: ('>u4', 4),     # ULONG - big-endian unsigned int32
-    }
-    
-    if c in fixed_size_map:
-        dtype_str, size = fixed_size_map[c]
-        total_bytes = size * count
-        data = readBytes(stream, total_bytes)
-        if len(data) != total_bytes:
-            raise Exception(f'Not enough bytes left for {count} values of type {CODE_TO_RC[c]}')
-        
-        # Use dtype string with explicit big-endian specification
-        arr = np.frombuffer(data, dtype=dtype_str)
-        return arr
-    else:
-        # For variable-length types, fall back to element-by-element reading
-        result = []
-        for _ in range(count):
-            result.append(readByRC(c, stream))
-        return result
+
+    dtype = RC_RAW_DTYPE.get(c)
+    if dtype is None:
+        return [readByRC(c, stream) for _ in range(count)]
+
+    total_bytes = dtype.itemsize * count
+    data = stream.read(total_bytes)
+    if len(data) != total_bytes:
+        raise Exception(f'Not enough bytes left for {count} values of type {CODE_TO_RC[c]}')
+    return decodeRawRC(c, np.frombuffer(data, dtype=dtype))

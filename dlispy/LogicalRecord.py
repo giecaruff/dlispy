@@ -84,7 +84,7 @@ class PublicEFLRType(Enum):
     UDI = 8
     LNAME = 9
     SPEC = 10
-    DICT = 12
+    DICT = 11
 
 
 class PublicEflrObject(Object):
@@ -152,7 +152,7 @@ class Origin(PublicEflrObject):
     NAME_SPACE_VERSION = 'NAME-SPACE-VERSION'
 
 
-class WellReferencePoint:
+class WellReferencePoint(PublicEflrObject):
     """
     Represents object within set "WELL-REFERENCE-POINT" in Origin EFLR
     """
@@ -431,7 +431,7 @@ def _getClassName(set_type):
 class StaticEFLR(PublicEFLR):
     """Represents Static EFLR"""
     SET_TYPES = {'CALIBRATION', 'CALIBRATION-COEFFICIENT', 'CALIBRATION-MEASUREMENT', 'COMPUTATION',
-                 'EQUIPMENT', 'GROUP','PARAMETER', 'PROCESS', 'SPICE', 'TOOL','ZONE'}
+                 'EQUIPMENT', 'GROUP','PARAMETER', 'PROCESS', 'SPLICE', 'TOOL','ZONE'}
 
 
     @staticmethod
@@ -564,89 +564,133 @@ class PrivateIFLR(IFLR):
     # TODO
     pass
 
+def _bufferEnd(bStream):
+    """End position of an in-memory stream, without moving it."""
+    if isinstance(bStream, io.BytesIO):
+        return bStream.getbuffer().nbytes
+    return endPos(bStream)
+
+
+def _readDescriptor(bStream):
+    """Read a component descriptor byte, return (role, descriptor)."""
+    b = bStream.read(1)
+    if not b:
+        raise Exception('Not enough bytes left to read a component descriptor')
+    desc = b[0]
+    return ROLE_BY_CODE[desc >> 5], desc
+
+
 def nextRole(bStream):
     """Return next role in this byte stream, note the position of stream remains the same after this operation.
     :param bStream: byte stream 
     :return: ComponentRole next fole in the stream  
     """
-    
     currPos = bStream.tell()
-    desc = '{0:08b}'.format(readUSHORT(bStream))
-    role = ComponentRole[desc[:3]]
+    role, _ = _readDescriptor(bStream)
     bStream.seek(currPos, io.SEEK_SET)
     return role
 
-def parseObjects(bStream, template):
+
+def parseObjects(bStream, template, eof=None):
     """Parse all the objects in the current set based on given template.
     :param bStream: The stream.
     :param template: Define the schema of the object, like attribute list
     :return: A list of object. It will end until current byte stream (which only includes single set)
     """
-    eof = endPos(bStream)
+    if eof is None:
+        eof = _bufferEnd(bStream)
     objs = []
     while bStream.tell() < eof:
-        obj = parseObject(bStream, template)
-        logger.debug(obj)
-        objs.append(obj)
+        objs.append(parseObject(bStream, template, eof))
     return objs
 
 
-def parseObject(bStream, template):
+def parseObject(bStream, template, eof=None):
     """Parse a single object
     :param bStream: Byte stream in memory
     :param template: Defines The object schema, like attribute list.
     :return: A Object
     """
-
-    eof = endPos(bStream)
-    desc = '{0:08b}'.format(readUSHORT(bStream))
-    role = ComponentRole[desc[:3]]
-    if role == OBJECT:
-        logger.debug("parsing object")
-        obj = Object()
-        # assert(int(desc[3])) # object must have label
-        obj._name = readOBNAME(bStream)
-        i = 0
-        while bStream.tell() < eof and nextRole(bStream) is not OBJECT:
-            if i < len(template.attrList):
-                attrRef = template.attrList[i]
-                attr = parseAttrInObj(bStream, attrRef)
-                if type(attr) is AbsentAttribute:
-                    logger.debug("get absentAttr")
-                obj._attributes.append(attr)
-            else:
-                attr = parseAttrInObjWithoutRef(bStream)
-                if type(attr) is AbsentAttribute:
-                    logger.debug("get absentAttr")
-                obj._attributes.append(attr)
-            i+=1
-        # start to read attributes
-        return obj
-    else:
+    if eof is None:
+        eof = _bufferEnd(bStream)
+    role, _ = _readDescriptor(bStream)
+    if role != OBJECT:
         raise Exception("Only object is allowed")
+    obj = Object()
+    obj._name = readOBNAME(bStream)
+    attrList = template.attrList
+    nTemplate = len(attrList)
+    attributes = obj._attributes
+    i = 0
+    while bStream.tell() < eof:
+        role, desc = _readDescriptor(bStream)
+        if role == OBJECT:
+            # Next object starts, rewind the descriptor.
+            bStream.seek(-1, io.SEEK_CUR)
+            break
+        attributes.append(_parseAttr(bStream, role, desc, attrList[i] if i < nTemplate else None))
+        i += 1
+    return obj
 
 
-
-def parseTemplate(bStream):
+def parseTemplate(bStream, eof=None):
     """Parse the Template in current byte stream, it terminates when meets an object.
     :param bStream: Byte stream
     :return: The template.
     """
+    if eof is None:
+        eof = _bufferEnd(bStream)
     template = Template()
-    eof = endPos(bStream)
-    while True:
-        currPos = bStream.tell()
-        if currPos <eof:
-            desc = '{0:08b}'.format(readUSHORT(bStream))
-            bStream.seek(currPos, io.SEEK_SET)
-            if ComponentRole[desc[:3]] == OBJECT:
-                return template
-            else:
-                assert(int(desc[3])) # all components in Template must have label.
-                template._attrList.append(parseAttributeInTemplate(bStream))
+    while bStream.tell() < eof:
+        role, desc = _readDescriptor(bStream)
+        if role == OBJECT:
+            bStream.seek(-1, io.SEEK_CUR)
+            return template
+        assert(desc & DESC_LABEL)  # all components in Template must have label.
+        template._attrList.append(_parseAttr(bStream, role, desc, None, inTemplate=True))
+    logger.warning("Encounter a Set without Objects")
+    return template
+
+
+def _parseAttr(bStream, role, desc, attrRef, inTemplate=False):
+    """
+    Parse the characteristics of an attribute component whose descriptor was already read.
+
+    :param attrRef: The matching attribute of the Template, its characteristics are the defaults. None if unknown.
+    :param inTemplate: Template attributes keep their value in ``_channelValue``.
+    """
+    if role == ATTRIB:
+        attr = Attribute()
+    elif role == INVATR:
+        attr = InvariantAttribute()
+    elif role == ABSATER:
+        return AbsentAttribute(attrRef)
+    else:
+        raise Exception("Only attribute is allowed")
+    if attrRef is not None:
+        attrRef.clone(attr)
+    if desc & DESC_LABEL:
+        attr._label = readIDENT(bStream)
+    if desc & DESC_COUNT:
+        attr._count = readUVARI(bStream)
+    if desc & DESC_REPCODE:
+        attr._repCode = readUSHORT(bStream)
+    if desc & DESC_UNITS:
+        attr._units = readUNITS(bStream)
+    if desc & DESC_VALUE:
+        count = attr._count
+        if count > 1:
+            reader = READ_RC_METHOD[attr._repCode] if 0 < attr._repCode < len(READ_RC_METHOD) else None
+            if reader is None:
+                raise Exception('Unexpected rc code :{}'.format(attr._repCode))
+            value = [reader(bStream) for _ in range(count)]
         else:
-            logger.warning("Encounter a Set without Objects")
-            break
+            value = readByRC(attr._repCode, bStream)
+        if inTemplate:
+            attr._channelValue = value
+        else:
+            attr._value = value
+    return attr
 
 
 def parseAttrInObj(bStream, attrRef):
@@ -655,74 +699,17 @@ def parseAttrInObj(bStream, attrRef):
     :param attrRef: Attribute defination in Template.
     :return: The attribute in current object
     """
-    # logger.debug("Attribute def:{}".format(attrRef))
+    role, desc = _readDescriptor(bStream)
+    return _parseAttr(bStream, role, desc, attrRef)
 
-    desc = '{0:08b}'.format(readUSHORT(bStream))
-    role = ComponentRole[desc[:3]]
-    if role == ATTRIB:
-        attr = Attribute()
-        attrRef.clone(attr)
-    elif role == INVATR:
-        attr = InvariantAttribute()
-        attrRef.clone(attr)
-    elif role == ABSATER:
-        attr = AbsentAttribute(attrRef)
-        return attr
-    else:
-        raise Exception("Only attribute is allowed")
-    if int(desc[3]): # label
-        attr._label = readIDENT(bStream)
-    if int(desc[4]): # count
-        attr._count = readUVARI(bStream)
-    if int(desc[5]): # representation code
-        attr._repCode = readUSHORT(bStream)
-    if int(desc[6]):
-        attr._units = readUNITS(bStream)
-
-    if int(desc[7]):
-        if attr._count> 1:
-            attr._value =  [readByRC(attr._repCode, bStream) for i in range(attr._count)]
-        else:
-            attr._value =  readByRC(attr._repCode, bStream)
-
-    # logger.debug(attr)
-    return attr
 
 def parseAttrInObjWithoutRef(bStream):
-    """Parse Single attribute in an object
+    """Parse Single attribute in an object which has no matching attribute in the Template.
     :param bStream: The byte stream
-    :param attrRef: Attribute defination in Template.
     :return: The attribute in current object
     """
-    # logger.debug("Attribute def:{}".format(attrRef))
-
-    desc = '{0:08b}'.format(readUSHORT(bStream))
-    role = ComponentRole[desc[:3]]
-    if role == ATTRIB:
-        attr = Attribute()
-    elif role == INVATR:
-        attr = InvariantAttribute()
-    elif role == ABSATER:
-        attr = AbsentAttribute()
-        return attr
-    else:
-        raise Exception("Only attribute is allowed")
-    if int(desc[3]): # label
-        attr._label = readIDENT(bStream)
-    if int(desc[4]): # count
-        attr._count = readUVARI(bStream)
-    if int(desc[5]): # representation code
-        attr._repCode = readUSHORT(bStream)
-    if int(desc[6]):
-        attr._units = readUNITS(bStream)
-
-    if int(desc[7]):
-        if attr._count> 1:
-            attr._value =  [readByRC(attr._repCode, bStream) for i in range(attr._count)]
-        else:
-            attr._value =  readByRC(attr._repCode, bStream)
-    return attr
-
+    role, desc = _readDescriptor(bStream)
+    return _parseAttr(bStream, role, desc, None)
 
 
 def parseAttributeInTemplate(bStream):
@@ -730,31 +717,8 @@ def parseAttributeInTemplate(bStream):
     :param bStream: The byte stream
     :return: An attribute,
     """
-    desc = '{0:08b}'.format(readUSHORT(bStream))
-    role = ComponentRole[desc[:3]]
-    if role == ATTRIB:
-        attr = Attribute()
-    elif role == INVATR:
-        attr = InvariantAttribute()
-    elif role == ABSATER:
-        attr = AbsentAttribute()
-        return attr
-    else:
-        raise Exception("Only attribute is allowed")
-    if int(desc[3]): # label
-        attr._label = readIDENT(bStream)
-    if int(desc[4]): # count
-        attr._count = readUVARI(bStream)
-    if int(desc[5]): # representation code
-        attr._repCode = readUSHORT(bStream)
-    if int(desc[6]):
-        attr._units = readUNITS(bStream)
-    if int(desc[7]):
-        if attr._count> 1:
-            attr._channelValue =  [readByRC(attr._repCode, bStream) for i in range(attr._count)]
-        else:
-            attr._channelValue =  readByRC(attr._repCode, bStream)
-    return attr
+    role, desc = _readDescriptor(bStream)
+    return _parseAttr(bStream, role, desc, None, inTemplate=True)
 
 
 def parseSet(bStream):
@@ -762,22 +726,22 @@ def parseSet(bStream):
     :param bStream: The byte stream
     :return: A set
     """
-    desc = '{0:08b}'.format(readUSHORT(bStream))
-    role = ComponentRole[desc[:3]]
+    eof = _bufferEnd(bStream)
+    role, desc = _readDescriptor(bStream)
     if role == SET:
         mySet = Set()
     elif role == RDSET:
         mySet = RedundantSet()
     elif role == RSET:
-        mySet = ReplacementSet
+        mySet = ReplacementSet()
     else:
         raise Exception("Only set is allowed")
-    assert(int(desc[3])) # set must have type
+    assert(desc & DESC_SET_TYPE) # set must have type
     mySet._type = readIDENT(bStream)
-    if int(desc[4]):
+    if desc & DESC_SET_NAME:
         mySet._name = readIDENT(bStream)
 
-    mySet.template = parseTemplate(bStream)
-    mySet.objects = parseObjects(bStream, mySet.template)
+    mySet.template = parseTemplate(bStream, eof)
+    mySet.objects = parseObjects(bStream, mySet.template, eof)
 
     return mySet
